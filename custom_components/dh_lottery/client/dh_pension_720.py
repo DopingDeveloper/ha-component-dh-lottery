@@ -333,56 +333,60 @@ class DhPension720:
     # Round info
     # ------------------------------------------------------------------
 
-    async def async_get_round_info(self) -> dict:
-        """현재 회차 정보 조회.
+    async def _game_round(self):
+        await self._ensure_session()
+        async with self.client.session.get(
+            f"{EL_BASE_URL}/roundRemainTime.do",
+            headers={"Referer": f"{EL_BASE_URL}/game/pension720/game.jsp"},
+        ) as resp:
+            text = (await resp.text()).lstrip()
+            if resp.status != 200 or not text.startswith("{"):
+                _LOGGER.debug("[PENSION720] 게임 회차 응답 형식 오류 (HTTP %s)", resp.status)
+                return None
+            data = json.loads(text)
+        if int(data.get("round", 0)) > 0:
+            return data
+        return None
 
-        1차: el.dhlottery.co.kr/roundRemainTime.do (JSESSIONID 필요)
-        실패 시 2차: 공개 당첨결과의 최신 추첨 회차 + 1
-        실패 시 3차: www.dhlottery.co.kr 구매이력에서 최근 회차 추출
-        실패 시 4차: 첫 추첨일(2020-05-07)과 매주 목요일 주기로 판매 회차 계산
-        """
-        # 1차 시도: el.dhlottery.co.kr
-        try:
-            await self._ensure_session()
-            async with self.client.session.get(
-                f"{EL_BASE_URL}/roundRemainTime.do",
-                headers={"Referer": f"{EL_BASE_URL}/game/pension720/game.jsp"},
-            ) as resp:
-                data = json.loads(await resp.text())
-            if isinstance(data, dict) and data.get("round"):
-                return data
-            _LOGGER.warning(f"[PENSION720] roundRemainTime.do 응답 이상: {str(data)[:100]}")
-        except Exception as e:
-            _LOGGER.warning(f"[PENSION720] 게임 서버 회차 조회 실패: {e}")
+    async def _public_round(self):
+        data = await self.client.async_get(
+            "pt720/selectPstPt720WnList.do", params={}
+        )
+        results = data.get("result", []) if isinstance(data, dict) else []
+        latest_draw = max(
+            (int(item.get("psltEpsd", 0)) for item in results), default=0
+        )
+        if latest_draw > 0:
+            current_round = latest_draw + 1
+            _LOGGER.info(
+                "[PENSION720] 공개 당첨결과 기반 판매 회차: %s",
+                current_round,
+            )
+            return {
+                "round": current_round,
+                "remainTime": None,
+                "source": "public_results",
+            }
+        return None
 
-        # 2차 fallback: 로그인 없이 사용 가능한 공식 당첨결과 API
-        try:
-            data = await self.client.async_get(
-                "pt720/selectPstPt720WnList.do", params={}
-            )
-            results = data.get("result", []) if isinstance(data, dict) else []
-            latest_draw = max(
-                (int(item.get("psltEpsd", 0)) for item in results), default=0
-            )
-            if latest_draw:
-                current_round = latest_draw + 1
-                _LOGGER.info(
-                    "[PENSION720] 공개 당첨결과 기반 판매 회차: %s",
-                    current_round,
-                )
-                return {
-                    "round": current_round,
-                    "remainTime": None,
-                    "source": "public_results",
-                }
-        except Exception as e:
-            _LOGGER.warning(f"[PENSION720] 공개 회차 조회 실패: {e}")
+    async def async_get_round_info(self, *, for_purchase: bool = False) -> dict:
+        """정기 조회는 공개 결과, 구매 시에는 마감 시간이 있는 게임 서버 우선."""
+        sources = (self._public_round, self._game_round)
+        if for_purchase:
+            sources = reversed(sources)
+        for lookup in sources:
+            try:
+                data = await lookup()
+                if data:
+                    return data
+            except Exception as err:
+                _LOGGER.debug("[PENSION720] %s 조회 실패: %s", lookup.__name__, err)
 
         # 3차 fallback: 구매이력에서 최근 회차 추출
         try:
             items = await self.client.async_get_buy_list("LP72")
-            if items:
-                current_round = max(int(item.get("ltEpsd", 0)) for item in items)
+            current_round = max((int(item.get("ltEpsd", 0)) for item in items), default=0)
+            if current_round > 0:
                 _LOGGER.info(f"[PENSION720] 구매이력 기반 회차: {current_round}")
                 return {
                     "round": current_round,
@@ -390,7 +394,7 @@ class DhPension720:
                     "source": "purchase_history",
                 }
         except Exception as e:
-            _LOGGER.warning(f"[PENSION720] 구매이력 회차 조회도 실패: {e}")
+            _LOGGER.debug(f"[PENSION720] 구매이력 회차 조회도 실패: {e}")
 
         # 4차 fallback: 연금복권 720+는 2020-05-07(목) 1회 추첨을
         # 시작으로 매주 목요일에 추첨한다. 외부 회차 API와 구매이력이
@@ -660,7 +664,7 @@ class DhPension720:
             await self.client.async_login()
             await self._ensure_session()
 
-        round_info = await self.async_get_round_info()
+        round_info = await self.async_get_round_info(for_purchase=True)
         current_round = int(round_info.get("round", 0))
         if not current_round:
             raise DhPension720PurchaseError("회차 정보를 가져올 수 없습니다")
@@ -809,7 +813,7 @@ class DhPension720:
             await self.client.async_login()
             await self._ensure_session()
 
-        round_info = await self.async_get_round_info()
+        round_info = await self.async_get_round_info(for_purchase=True)
         current_round = round_info.get("round", 0)
         if not current_round:
             raise DhPension720PurchaseError("회차 정보를 가져올 수 없습니다")
